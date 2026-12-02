@@ -3,6 +3,7 @@ package io.github.doromere.downloader.data
 import android.content.Context
 import io.github.doromere.downloader.domain.AudioFormat
 import io.github.doromere.downloader.domain.DownloadKind
+import io.github.doromere.downloader.domain.SplitSpec
 import io.github.doromere.downloader.domain.VideoQuality
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,7 @@ object DownloadRepository {
     private const val KEY_FOLDER_URI = "custom_folder_uri"
     private const val KEY_FOLDER_LABEL = "custom_folder_label"
     private const val KEY_USE_ARIA2C = "use_aria2c"
+    private const val KEY_AUTO_SPLIT_MIN = "auto_offer_split_min"
     private const val HISTORY_FILE = "tasks.json"
     private const val COOKIES_FILE = "cookies.txt"
 
@@ -74,6 +76,7 @@ object DownloadRepository {
             .putString(KEY_FOLDER_URI, newSettings.customFolderUri)
             .putString(KEY_FOLDER_LABEL, newSettings.customFolderLabel)
             .putBoolean(KEY_USE_ARIA2C, newSettings.useAria2c)
+            .putInt(KEY_AUTO_SPLIT_MIN, newSettings.autoOfferSplitMinutes)
             .apply()
     }
 
@@ -163,7 +166,8 @@ object DownloadRepository {
         val folderUri = prefs.getString(KEY_FOLDER_URI, null)
         val folderLabel = prefs.getString(KEY_FOLDER_LABEL, null)
         val useAria2c = prefs.getBoolean(KEY_USE_ARIA2C, false)
-        _settings.value = AppSettings(q, af, folderUri, folderLabel, useAria2c)
+        val autoSplitMin = prefs.getInt(KEY_AUTO_SPLIT_MIN, 20)
+        _settings.value = AppSettings(q, af, folderUri, folderLabel, useAria2c, autoSplitMin)
     }
 
     @Synchronized
@@ -198,6 +202,7 @@ object DownloadRepository {
                     put("errorLog", t.errorLog ?: JSONObject.NULL)
                     put("savedPath", t.savedPath ?: JSONObject.NULL)
                     put("savedUri", t.savedUri ?: JSONObject.NULL)
+                    put("splitSpec", t.splitSpec.serialize())
                     put("tracks", tracksArr)
                     put("createdAt", t.createdAt)
                 }
@@ -261,6 +266,7 @@ object DownloadRepository {
                         errorLog = if (o.isNull("errorLog")) null else o.optString("errorLog"),
                         savedPath = if (o.isNull("savedPath")) null else o.optString("savedPath"),
                         savedUri = if (o.isNull("savedUri")) null else o.optString("savedUri"),
+                        splitSpec = SplitSpec.deserialize(o.optString("splitSpec", "NONE")),
                         tracks = tracks,
                         createdAt = o.optLong("createdAt", System.currentTimeMillis())
                     )

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -40,6 +41,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -84,6 +86,9 @@ import io.github.doromere.downloader.domain.VideoQuality
 fun DownloaderScreen(
     inputUrl: String,
     onInputUrlChange: (String) -> Unit,
+    splitRequested: Boolean,
+    onSplitRequestedChange: (Boolean) -> Unit,
+    isProbingVideo: Boolean,
     initError: String?,
     statusBanner: String?,
     isUpdatingYtDlp: Boolean,
@@ -191,10 +196,22 @@ fun DownloaderScreen(
                 VideoQuality.entries.forEach { q ->
                     FilterChip(
                         selected = selectedQuality == q,
-                        onClick = { selectedQuality = q },
+                        onClick = {
+                            selectedQuality = q
+                            if (q == VideoQuality.AUDIO_ONLY) onSplitRequestedChange(false)
+                        },
                         label = { Text(q.label) }
                     )
                 }
+                FilterChip(
+                    selected = splitRequested && selectedQuality != VideoQuality.AUDIO_ONLY,
+                    enabled = selectedQuality != VideoQuality.AUDIO_ONLY,
+                    onClick = { onSplitRequestedChange(!splitRequested) },
+                    leadingIcon = {
+                        Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("На части") }
+                )
             }
 
             Spacer(modifier = Modifier.height(6.dp))
@@ -205,12 +222,21 @@ fun DownloaderScreen(
             ) {
                 Button(
                     onClick = { onStartDownload(inputUrl, selectedQuality) },
-                    enabled = inputUrl.isNotBlank(),
+                    enabled = inputUrl.isNotBlank() && !isProbingVideo,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Default.Download, contentDescription = null)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Скачать")
+                    if (isProbingVideo) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Анализ видео…")
+                    } else {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Скачать")
+                    }
                 }
                 OutlinedButton(onClick = onImportPlaylist) {
                     Icon(Icons.Default.PlaylistAdd, contentDescription = null)
@@ -576,6 +602,7 @@ private fun SettingsDialog(
     var quality by remember { mutableStateOf(settings.defaultQuality) }
     var audioFmt by remember { mutableStateOf(settings.audioFormat) }
     var useAria2c by remember { mutableStateOf(settings.useAria2c) }
+    var autoSplitMin by remember { mutableStateOf(settings.autoOfferSplitMinutes) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -602,6 +629,17 @@ private fun SettingsDialog(
                             selected = audioFmt == f,
                             onClick = { audioFmt = f },
                             label = { Text(f.ext.uppercase()) }
+                        )
+                    }
+                }
+
+                Text("Предлагать нарезку видео от", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "Выкл", 10 to "10 мин", 20 to "20 мин", 30 to "30 мин", 60 to "60 мин").forEach { (mins, label) ->
+                        FilterChip(
+                            selected = autoSplitMin == mins,
+                            onClick = { autoSplitMin = mins },
+                            label = { Text(label) }
                         )
                     }
                 }
@@ -685,7 +723,8 @@ private fun SettingsDialog(
                     settings.copy(
                         defaultQuality = quality,
                         audioFormat = audioFmt,
-                        useAria2c = useAria2c
+                        useAria2c = useAria2c,
+                        autoOfferSplitMinutes = autoSplitMin
                     )
                 )
             }) {

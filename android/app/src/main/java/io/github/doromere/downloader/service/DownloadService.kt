@@ -26,7 +26,9 @@ import io.github.doromere.downloader.data.TrackProgress
 import io.github.doromere.downloader.data.TrackStatus
 import io.github.doromere.downloader.domain.AudioFormat
 import io.github.doromere.downloader.domain.DownloadKind
+import io.github.doromere.downloader.domain.SplitSpec
 import io.github.doromere.downloader.domain.VideoQuality
+import io.github.doromere.downloader.domain.VideoSplitter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -184,6 +186,11 @@ class DownloadService : Service() {
                 return
             }
 
+            if (task.splitSpec !is SplitSpec.None && task.quality != VideoQuality.AUDIO_ONLY) {
+                val handledSplit = trySplitAndSaveVideo(task, staging)
+                if (handledSplit) return
+            }
+
             val saved = StorageSaver.saveFilesToDownloads(this, staging, task.service)
             if (saved.isEmpty()) {
                 failTask(task, "Файл не был создан загрузчиком")
@@ -222,6 +229,97 @@ class DownloadService : Service() {
         } finally {
             staging.deleteRecursively()
         }
+    }
+
+    private fun trySplitAndSaveVideo(task: DownloadTask, staging: File): Boolean {
+        val videoFile = staging.walkTopDown()
+            .firstOrNull { it.isFile && it.extension.lowercase() in setOf("mp4", "m4v", "mov") }
+            ?: return false
+
+        val baseTitle = videoFile.nameWithoutExtension
+        val durationSec = VideoSplitter.readDurationUs(videoFile) / 1_000_000L
+        val estimatedCount = VideoSplitter.estimatePartCount(durationSec, task.splitSpec)
+        if (estimatedCount <= 1) return false
+
+        val initialParts = (0 until estimatedCount).map { idx ->
+            val num = (idx + 1).toString().padStart(estimatedCount.toString().length.coerceAtLeast(2), '0')
+            TrackProgress(index = idx, title = "Часть $num — $baseTitle", status = TrackStatus.QUEUED)
+        }
+        DownloadRepository.updateTask(task.id) {
+            it.copy(
+                title = baseTitle,
+                progress = 85f,
+                detail = "Нарезка на части (${task.splitSpec.summaryLabel()})…",
+                tracks = initialParts
+            )
+        }
+        updateNotification(task.service, "Нарезка на части…", task.id, 85, indeterminate = false)
+
+        val partsDir = File(staging, "parts").apply { mkdirs() }
+        val splitFiles = runCatching {
+            VideoSplitter.splitMp4(
+                inputFile = videoFile,
+                outputDir = partsDir,
+                baseName = baseTitle,
+                spec = task.splitSpec,
+                isCancelled = {
+                    cancelledIds.contains(task.id) ||
+                        DownloadRepository.getTask(task.id)?.status == DownloadStatus.CANCELLED
+                }
+            ) { idx, total, partName ->
+                val pct = (85f + ((idx.toFloat() / total) * 14f)).coerceIn(85f, 99f)
+                DownloadRepository.updateTaskInMemory(task.id) { current ->
+                    current.copy(
+                        progress = pct,
+                        detail = "Нарезка ${idx + 1}/$total: $partName",
+                        tracks = current.tracks.map { tr ->
+                            when {
+                                tr.index < idx -> tr.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                                tr.index == idx -> tr.copy(status = TrackStatus.RUNNING, progress = 50f)
+                                else -> tr
+                            }
+                        }
+                    )
+                }
+                updateNotification(task.service, "Нарезка ${idx + 1}/$total", task.id, pct.toInt(), false)
+            }
+        }.getOrElse { err ->
+            if (err is InterruptedException) throw err
+            partsDir.deleteRecursively()
+            return false
+        }
+
+        if (splitFiles.isEmpty()) {
+            partsDir.deleteRecursively()
+            return false
+        }
+
+        videoFile.delete()
+        val saved = StorageSaver.saveFilesToDownloads(this, partsDir, task.service, subFolder = baseTitle)
+        if (saved.isEmpty()) return false
+
+        val first = saved.first()
+        val finalTracks = saved.mapIndexed { idx, sf ->
+            TrackProgress(
+                index = idx,
+                title = sf.displayPath.substringAfterLast('/'),
+                status = TrackStatus.COMPLETED,
+                progress = 100f
+            )
+        }
+        DownloadRepository.updateTask(task.id) {
+            it.copy(
+                title = baseTitle,
+                status = DownloadStatus.COMPLETED,
+                progress = 100f,
+                detail = "Разделено на ${saved.size} част.",
+                savedPath = first.displayPath,
+                savedUri = first.contentUri,
+                tracks = finalTracks
+            )
+        }
+        postResultNotification(task.service, "Разделено на ${saved.size} част. → $baseTitle")
+        return true
     }
 
     private fun isYtPlaylistUrl(url: String): Boolean {

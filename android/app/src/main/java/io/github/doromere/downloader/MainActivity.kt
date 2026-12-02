@@ -11,7 +11,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,14 +25,20 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.github.doromere.downloader.data.DownloadRepository
 import io.github.doromere.downloader.data.DownloadTask
 import io.github.doromere.downloader.data.TrackProgress
@@ -34,20 +46,34 @@ import io.github.doromere.downloader.domain.DownloadKind
 import io.github.doromere.downloader.domain.ParsedPlaylist
 import io.github.doromere.downloader.domain.PlaylistDumpParser
 import io.github.doromere.downloader.domain.ServiceMatch
+import io.github.doromere.downloader.domain.SplitSpec
 import io.github.doromere.downloader.domain.UrlRouter
 import io.github.doromere.downloader.domain.VideoQuality
+import io.github.doromere.downloader.domain.VideoSplitter
 import io.github.doromere.downloader.service.DownloadService
 import io.github.doromere.downloader.ui.DownloaderScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+data class VideoSplitOffer(
+    val match: ServiceMatch,
+    val quality: VideoQuality,
+    val title: String,
+    val durationSeconds: Long,
+    val estimatedSizeBytes: Long
+)
 
 class MainActivity : ComponentActivity() {
     private var inputUrl by mutableStateOf("")
+    private var splitRequested by mutableStateOf(false)
+    private var isProbingVideo by mutableStateOf(false)
     private var statusBanner by mutableStateOf<String?>(null)
     private var isUpdatingYtDlp by mutableStateOf(false)
     private var pendingMassConfirmation by mutableStateOf<Pair<List<ServiceMatch>, VideoQuality>?>(null)
     private var pendingPlaylistConfirmation by mutableStateOf<ParsedPlaylist?>(null)
+    private var pendingSplitOffer by mutableStateOf<VideoSplitOffer?>(null)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -102,6 +128,9 @@ class MainActivity : ComponentActivity() {
                         inputUrl = it
                         statusBanner = null
                     },
+                    splitRequested = splitRequested,
+                    onSplitRequestedChange = { splitRequested = it },
+                    isProbingVideo = isProbingVideo,
                     initError = app.initError,
                     statusBanner = statusBanner,
                     isUpdatingYtDlp = isUpdatingYtDlp,
@@ -141,7 +170,8 @@ class MainActivity : ComponentActivity() {
                         } else {
                             enqueueMatch(
                                 ServiceMatch(task.url, task.service, task.kind, false),
-                                task.quality
+                                task.quality,
+                                task.splitSpec
                             )
                         }
                     },
@@ -194,6 +224,19 @@ class MainActivity : ComponentActivity() {
                             TextButton(onClick = { pendingPlaylistConfirmation = null }) {
                                 Text("Отмена")
                             }
+                        }
+                    )
+                }
+
+                pendingSplitOffer?.let { offer ->
+                    SplitVideoDialog(
+                        offer = offer,
+                        onDismiss = { pendingSplitOffer = null },
+                        onConfirm = { spec ->
+                            pendingSplitOffer = null
+                            splitRequested = false
+                            enqueueMatch(offer.match, offer.quality, spec)
+                            inputUrl = ""
                         }
                     )
                 }
@@ -320,18 +363,95 @@ class MainActivity : ComponentActivity() {
             pendingMassConfirmation = matches to quality
             return
         }
+
+        val single = matches.singleOrNull()
+        val thresholdMin = DownloadRepository.settings.value.autoOfferSplitMinutes
+        val canOfferSplit = single != null &&
+            (single.kind == DownloadKind.VIDEO || single.kind == DownloadKind.GENERIC) &&
+            quality != VideoQuality.AUDIO_ONLY &&
+            (splitRequested || thresholdMin > 0)
+
+        if (canOfferSplit && single != null) {
+            probeAndSubmitVideo(single, quality, thresholdMin, forceOffer = splitRequested)
+            return
+        }
+
         matches.forEach { enqueueMatch(it, quality) }
         inputUrl = ""
     }
 
-    private fun enqueueMatch(match: ServiceMatch, quality: VideoQuality) {
+    private fun probeAndSubmitVideo(
+        match: ServiceMatch,
+        quality: VideoQuality,
+        thresholdMin: Int,
+        forceOffer: Boolean
+    ) {
+        if (isProbingVideo) return
+        isProbingVideo = true
+        lifecycleScope.launch {
+            val probe = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sort = when (quality) {
+                        VideoQuality.Q1080 -> "res:1080,ext:mp4:m4a"
+                        VideoQuality.Q720 -> "res:720,ext:mp4:m4a"
+                        else -> "res,ext:mp4:m4a"
+                    }
+                    val req = YoutubeDLRequest(match.url).apply {
+                        addOption("--no-playlist")
+                        addOption("-S", sort)
+                        addOption("--dump-single-json")
+                        DownloadRepository.cookiesFile()?.let { addOption("--cookies", it.absolutePath) }
+                    }
+                    val out = YoutubeDL.getInstance().execute(req, "probe_${System.currentTimeMillis()}") { _, _, _ -> }.out
+                    val obj = JSONObject(out)
+                    val title = obj.optString("title").ifBlank { match.service }
+                    val durSec = obj.optDouble("duration", 0.0).toLong()
+                    var size = maxOf(obj.optLong("filesize", 0L), obj.optLong("filesize_approx", 0L))
+                    if (size <= 0L) {
+                        val reqFmts = obj.optJSONArray("requested_formats")
+                        if (reqFmts != null) {
+                            var sum = 0L
+                            for (i in 0 until reqFmts.length()) {
+                                val f = reqFmts.optJSONObject(i) ?: continue
+                                sum += maxOf(f.optLong("filesize", 0L), f.optLong("filesize_approx", 0L))
+                            }
+                            size = sum
+                        }
+                    }
+                    VideoSplitOffer(match, quality, title, durSec, size)
+                }.getOrNull()
+            }
+            isProbingVideo = false
+
+            val shouldOffer = forceOffer || (
+                probe != null && (
+                    (thresholdMin > 0 && probe.durationSeconds >= thresholdMin * 60L) ||
+                        probe.estimatedSizeBytes >= 300L * 1024L * 1024L
+                    )
+                )
+
+            if (shouldOffer) {
+                pendingSplitOffer = probe ?: VideoSplitOffer(match, quality, match.service, 0L, 0L)
+            } else {
+                enqueueMatch(match, quality)
+                inputUrl = ""
+            }
+        }
+    }
+
+    private fun enqueueMatch(
+        match: ServiceMatch,
+        quality: VideoQuality,
+        splitSpec: SplitSpec = SplitSpec.None
+    ) {
         val audioFmt = DownloadRepository.settings.value.audioFormat
         val task = DownloadTask(
             url = match.url,
             service = match.service,
             kind = match.kind,
             quality = quality,
-            audioFormat = audioFmt
+            audioFormat = audioFmt,
+            splitSpec = splitSpec
         )
         DownloadRepository.enqueue(task)
         DownloadService.enqueue(this, task.id)
@@ -405,6 +525,109 @@ class MainActivity : ComponentActivity() {
         }
         if (perms.isNotEmpty()) {
             permissionLauncher.launch(perms.toTypedArray())
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SplitVideoDialog(
+    offer: VideoSplitOffer,
+    onDismiss: () -> Unit,
+    onConfirm: (SplitSpec) -> Unit
+) {
+    var byPartsMode by remember { mutableStateOf(true) }
+    var selectedParts by remember { mutableIntStateOf(3) }
+    var selectedMinutes by remember { mutableIntStateOf(15) }
+
+    val spec = if (byPartsMode) SplitSpec.ByParts(selectedParts) else SplitSpec.ByDurationMinutes(selectedMinutes)
+    val estCount = VideoSplitter.estimatePartCount(offer.durationSeconds, spec)
+    val durText = if (offer.durationSeconds > 0L) VideoSplitter.formatDuration(offer.durationSeconds) else null
+    val sizeText = if (offer.estimatedSizeBytes > 0L) VideoSplitter.formatSize(offer.estimatedSizeBytes) else null
+    val metaLine = listOfNotNull(durText, sizeText).joinToString(" • ")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Разделить видео на части?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(offer.title, style = MaterialTheme.typography.titleSmall)
+                if (metaLine.isNotBlank()) {
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = byPartsMode,
+                        onClick = { byPartsMode = true },
+                        label = { Text("По числу частей") }
+                    )
+                    FilterChip(
+                        selected = !byPartsMode,
+                        onClick = { byPartsMode = false },
+                        label = { Text("По длительности") }
+                    )
+                }
+                if (byPartsMode) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(2, 3, 4, 5, 6, 8, 10).forEach { count ->
+                            FilterChip(
+                                selected = selectedParts == count,
+                                onClick = { selectedParts = count },
+                                label = { Text("$count") }
+                            )
+                        }
+                    }
+                    if (offer.durationSeconds > 0L) {
+                        val perPart = VideoSplitter.formatDuration((offer.durationSeconds / selectedParts).coerceAtLeast(1L))
+                        Text("Итог: $selectedParts част. (по ~$perPart)", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(5, 10, 15, 20, 30, 60).forEach { mins ->
+                            FilterChip(
+                                selected = selectedMinutes == mins,
+                                onClick = { selectedMinutes = mins },
+                                label = { Text("$mins мин") }
+                            )
+                        }
+                    }
+                    if (offer.durationSeconds > 0L) {
+                        Text("Итог: ~$estCount част. (по $selectedMinutes мин)", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(spec) }) {
+                Text("Разделить")
+            }
+        },
+        dismissButton = {
+            RowForSplitActions(
+                onWhole = { onConfirm(SplitSpec.None) },
+                onCancel = onDismiss
+            )
+        }
+    )
+}
+
+@Composable
+private fun RowForSplitActions(
+    onWhole: () -> Unit,
+    onCancel: () -> Unit
+) {
+    androidx.compose.foundation.layout.Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        TextButton(onClick = onWhole) {
+            Text("Целиком")
+        }
+        TextButton(onClick = onCancel) {
+            Text("Отмена")
         }
     }
 }

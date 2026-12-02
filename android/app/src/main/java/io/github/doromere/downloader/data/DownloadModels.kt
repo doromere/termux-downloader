@@ -2,6 +2,7 @@ package io.github.doromere.downloader.data
 
 import io.github.doromere.downloader.domain.AudioFormat
 import io.github.doromere.downloader.domain.DownloadKind
+import io.github.doromere.downloader.domain.SplitSpec
 import io.github.doromere.downloader.domain.VideoQuality
 import java.util.UUID
 
@@ -46,6 +47,7 @@ data class DownloadTask(
     val errorLog: String? = null,
     val savedPath: String? = null,
     val savedUri: String? = null,
+    val splitSpec: SplitSpec = SplitSpec.None,
     val tracks: List<TrackProgress> = emptyList(),
     val createdAt: Long = System.currentTimeMillis()
 )
@@ -55,5 +57,6 @@ data class AppSettings(
     val audioFormat: AudioFormat = AudioFormat.MP3,
     val customFolderUri: String? = null,
     val customFolderLabel: String? = null,
-    val useAria2c: Boolean = false
+    val useAria2c: Boolean = false,
+    val autoOfferSplitMinutes: Int = 20
 )
