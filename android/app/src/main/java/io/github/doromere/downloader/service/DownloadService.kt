@@ -48,6 +48,7 @@ class DownloadService : Service() {
     private val queue = Channel<String>(Channel.UNLIMITED)
     private val pendingTasks = AtomicInteger(0)
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val retryModeIds = ConcurrentHashMap.newKeySet<String>()
     private var workerJob: Job? = null
 
     override fun onCreate() {
@@ -107,11 +108,21 @@ class DownloadService : Service() {
                     queue.trySend(taskId)
                 }
             }
+            ACTION_RETRY_FAILED -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID)
+                if (!taskId.isNullOrBlank()) {
+                    retryModeIds.add(taskId)
+                    pendingTasks.incrementAndGet()
+                    startForegroundCompat("Повтор ошибочных треков…", taskId, 0, indeterminate = true)
+                    queue.trySend(taskId)
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
     private fun runTask(task: DownloadTask) {
+        val isRetryFailed = retryModeIds.remove(task.id)
         val staging = File(cacheDir, "staging/${task.id}").apply {
             deleteRecursively()
             mkdirs()
@@ -121,6 +132,11 @@ class DownloadService : Service() {
                 it.copy(status = DownloadStatus.RUNNING, progress = 0f, detail = "Запуск…")
             }
             updateNotification(task.service, "Подготовка…", task.id, 0, indeterminate = true)
+
+            if (isRetryFailed) {
+                retryFailedTrackList(task, staging)
+                return
+            }
 
             when (task.kind) {
                 DownloadKind.DRM_BLOCKED -> {
@@ -352,12 +368,50 @@ class DownloadService : Service() {
             if (entryUrl.isBlank()) continue
             val title = e.optString("title").ifBlank { "Трек ${i + 1}" }
             val artist = e.optString("uploader").ifBlank { e.optString("channel") }
-            items.add(entryUrl to TrackProgress(index = items.size, title = title, artist = artist))
+            items.add(entryUrl to TrackProgress(index = items.size, title = title, artist = artist, sourceUrl = entryUrl))
         }
         if (items.isEmpty()) return false
 
         executeTrackQueue(task, staging, playlistTitle, items, audioOnly = audioOnly, isSearch = false)
         return true
+    }
+
+    private fun retryFailedTrackList(task: DownloadTask, staging: File) {
+        val toRetry = task.tracks.filter {
+            it.status == TrackStatus.QUEUED ||
+                it.status == TrackStatus.FAILED ||
+                it.status == TrackStatus.SKIPPED ||
+                it.status == TrackStatus.CANCELLED
+        }
+        if (toRetry.isEmpty()) return
+
+        val items = toRetry.map { tr ->
+            val url = if (tr.sourceUrl.isNotBlank()) {
+                if (tr.sourceUrl.startsWith("ytsearch3:")) {
+                    "ytsearch5:" + tr.sourceUrl.removePrefix("ytsearch3:")
+                } else {
+                    tr.sourceUrl
+                }
+            } else {
+                val query = listOf(tr.artist, tr.title).filter { it.isNotBlank() }.joinToString(" ")
+                "ytsearch5:$query"
+            }
+            url to tr
+        }
+        val audioOnly = task.kind == DownloadKind.AUDIO ||
+            task.kind == DownloadKind.MUSIC_CATALOG ||
+            task.kind == DownloadKind.PLAYLIST_DUMP ||
+            task.quality == VideoQuality.AUDIO_ONLY
+        val isSearch = items.any { it.first.startsWith("ytsearch") }
+        executeTrackQueue(
+            task = task,
+            staging = staging,
+            folderName = task.playlistSubfolder ?: task.title,
+            items = items,
+            audioOnly = audioOnly,
+            isSearch = isSearch,
+            isRetry = true
+        )
     }
 
     private fun downloadMusicCatalog(task: DownloadTask, staging: File) {
@@ -381,7 +435,8 @@ class DownloadService : Service() {
         if (tracks.isEmpty()) throw IllegalStateException("Список треков пуст")
         val items = tracks.mapIndexed { idx, t ->
             val query = listOf(t.artist, t.title).filter { it.isNotBlank() }.joinToString(" ")
-            "ytsearch3:$query" to TrackProgress(index = idx, title = t.title, artist = t.artist)
+            val src = "ytsearch3:$query"
+            src to TrackProgress(index = idx, title = t.title, artist = t.artist, sourceUrl = src)
         }
         executeTrackQueue(task, staging, folderName, items, audioOnly = true, isSearch = true)
     }
@@ -392,16 +447,21 @@ class DownloadService : Service() {
         folderName: String?,
         items: List<Pair<String, TrackProgress>>,
         audioOnly: Boolean,
-        isSearch: Boolean
+        isSearch: Boolean,
+        isRetry: Boolean = false
     ) {
-        val total = items.size
         val trackList = items.map { it.second }
         val cleanTitle = folderName?.takeIf { it.isNotBlank() }
-            ?: if (total == 1) trackList.first().displayTitle else "${task.service} ($total треков)"
+            ?: if (trackList.size == 1) trackList.first().displayTitle else "${task.service} (${trackList.size} треков)"
 
-        DownloadRepository.updateTask(task.id) {
-            it.copy(title = cleanTitle, tracks = trackList)
+        if (!isRetry) {
+            DownloadRepository.updateTask(task.id) {
+                it.copy(title = cleanTitle, playlistSubfolder = folderName, tracks = trackList)
+            }
         }
+
+        val totalAll = DownloadRepository.getTask(task.id)?.tracks?.size ?: items.size
+        val runCount = items.size
 
         val targetDir = if (!folderName.isNullOrBlank()) {
             File(staging, folderName.replace(Regex("""[\\/:*?"<>|]+"""), "_")).apply { mkdirs() }
@@ -410,9 +470,8 @@ class DownloadService : Service() {
         }
 
         var lastNotifMs = 0L
-        var completedCount = 0
 
-        for ((idx, pair) in items.withIndex()) {
+        for ((stepIdx, pair) in items.withIndex()) {
             if (cancelledIds.contains(task.id) ||
                 DownloadRepository.getTask(task.id)?.status == DownloadStatus.CANCELLED
             ) {
@@ -420,19 +479,20 @@ class DownloadService : Service() {
                 return
             }
             val (targetUrl, trackInfo) = pair
+            val trackIdx = trackInfo.index
             val trackLabel = trackInfo.displayTitle
-            val basePct = (idx.toFloat() / total) * 100f
+            val basePct = (stepIdx.toFloat() / runCount) * 100f
 
             DownloadRepository.updateTask(task.id) { current ->
                 current.copy(
                     progress = basePct,
-                    detail = "${idx + 1}/$total: $trackLabel",
+                    detail = "${stepIdx + 1}/$runCount: $trackLabel",
                     tracks = current.tracks.map {
-                        if (it.index == idx) it.copy(status = TrackStatus.RUNNING, progress = 0f) else it
+                        if (it.index == trackIdx) it.copy(status = TrackStatus.RUNNING, progress = 0f, errorMessage = null) else it
                     }
                 )
             }
-            updateNotification(task.service, "${idx + 1}/$total: $trackLabel", task.id, basePct.toInt(), false)
+            updateNotification(task.service, "${stepIdx + 1}/$runCount: $trackLabel", task.id, basePct.toInt(), false)
 
             val beforeFiles = targetDir.listFiles()?.map { it.name }?.toSet().orEmpty()
             val request = if (audioOnly) {
@@ -445,16 +505,17 @@ class DownloadService : Service() {
                 request.addOption("--max-downloads", "1")
             }
 
+            var trackErrMsg: String? = null
             runCatching {
                 YoutubeDL.getInstance().execute(request, task.id) { progress, _, _ ->
                     if (cancelledIds.contains(task.id)) return@execute
                     val tPct = if (progress >= 0f) progress.coerceIn(0f, 100f) else 0f
-                    val overall = (((idx + tPct / 100f) / total) * 100f).coerceIn(0f, 99f)
+                    val overall = (((stepIdx + tPct / 100f) / runCount) * 100f).coerceIn(0f, 99f)
                     DownloadRepository.updateTaskInMemory(task.id) { current ->
                         current.copy(
                             progress = overall,
                             tracks = current.tracks.map {
-                                if (it.index == idx) it.copy(progress = tPct) else it
+                                if (it.index == trackIdx) it.copy(progress = tPct) else it
                             }
                         )
                     }
@@ -463,13 +524,15 @@ class DownloadService : Service() {
                         lastNotifMs = now
                         updateNotification(
                             task.service,
-                            "${idx + 1}/$total (${tPct.toInt()}%): $trackLabel",
+                            "${stepIdx + 1}/$runCount (${tPct.toInt()}%): $trackLabel",
                             task.id,
                             overall.toInt(),
                             false
                         )
                     }
                 }
+            }.onFailure { err ->
+                trackErrMsg = extractErrorSummary(err.message)
             }
 
             if (cancelledIds.contains(task.id) ||
@@ -485,15 +548,15 @@ class DownloadService : Service() {
                 ?.toSet()
                 .orEmpty()
             val trackDone = (afterFiles - beforeFiles).isNotEmpty()
-            if (trackDone) completedCount++
 
             DownloadRepository.updateTask(task.id) { current ->
                 current.copy(
                     tracks = current.tracks.map {
-                        if (it.index == idx) {
+                        if (it.index == trackIdx) {
                             it.copy(
                                 status = if (trackDone) TrackStatus.COMPLETED else TrackStatus.FAILED,
-                                progress = if (trackDone) 100f else 0f
+                                progress = if (trackDone) 100f else 0f,
+                                errorMessage = if (trackDone) null else (trackErrMsg ?: "Не найден или ошибка загрузки")
                             )
                         } else {
                             it
@@ -503,18 +566,36 @@ class DownloadService : Service() {
             }
         }
         val saved = StorageSaver.saveFilesToDownloads(this, targetDir, task.service, folderName)
-        if (saved.isEmpty()) throw IllegalStateException("Не удалось скачать треки")
-        val first = saved.first()
+        if (saved.isEmpty() && !isRetry) {
+            throw IllegalStateException("Не удалось скачать треки")
+        }
+
+        val currentTracks = DownloadRepository.getTask(task.id)?.tracks.orEmpty()
+        val doneAll = currentTracks.count { it.status == TrackStatus.COMPLETED }
+        val failAll = currentTracks.count { it.status == TrackStatus.FAILED }
+        val firstSaved = saved.firstOrNull()
+        val detailText = if (failAll > 0) {
+            "Сохранено ($doneAll из $totalAll, ошибок: $failAll)"
+        } else {
+            "Сохранено ($doneAll из $totalAll)"
+        }
+
         DownloadRepository.updateTask(task.id) {
             it.copy(
                 status = DownloadStatus.COMPLETED,
                 progress = 100f,
-                detail = "Сохранено ($completedCount из $total)",
-                savedPath = first.displayPath,
-                savedUri = first.contentUri
+                detail = detailText,
+                needsFailedPrompt = failAll > 0,
+                savedPath = firstSaved?.displayPath ?: it.savedPath,
+                savedUri = firstSaved?.contentUri ?: it.savedUri
             )
         }
-        postResultNotification(task.service, "Скачано $completedCount из $total → $cleanTitle")
+        val notifText = if (failAll > 0) {
+            "Скачано $doneAll из $totalAll (ошибок: $failAll) → $cleanTitle"
+        } else {
+            "Скачано $doneAll из $totalAll → $cleanTitle"
+        }
+        postResultNotification(task.service, notifText)
     }
 
     private fun markRemainingTracksCancelled(taskId: String) {
@@ -775,12 +856,22 @@ class DownloadService : Service() {
     companion object {
         private const val NOTIF_PROGRESS_ID = 1001
         const val ACTION_ENQUEUE = "io.github.doromere.downloader.ENQUEUE"
+        const val ACTION_RETRY_FAILED = "io.github.doromere.downloader.RETRY_FAILED"
         const val ACTION_CANCEL = "io.github.doromere.downloader.CANCEL"
         const val EXTRA_TASK_ID = "task_id"
 
         fun enqueue(context: Context, taskId: String) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE
+                putExtra(EXTRA_TASK_ID, taskId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retryFailed(context: Context, taskId: String) {
+            DownloadRepository.prepareRetryFailedTracks(taskId)
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = ACTION_RETRY_FAILED
                 putExtra(EXTRA_TASK_ID, taskId)
             }
             ContextCompat.startForegroundService(context, intent)

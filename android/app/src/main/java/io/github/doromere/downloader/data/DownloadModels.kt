@@ -19,6 +19,7 @@ enum class TrackStatus {
     RUNNING,
     COMPLETED,
     FAILED,
+    SKIPPED,
     CANCELLED
 }
 
@@ -26,6 +27,8 @@ data class TrackProgress(
     val index: Int,
     val title: String,
     val artist: String = "",
+    val sourceUrl: String = "",
+    val errorMessage: String? = null,
     val status: TrackStatus = TrackStatus.QUEUED,
     val progress: Float = 0f
 ) {
@@ -48,6 +51,8 @@ data class DownloadTask(
     val savedPath: String? = null,
     val savedUri: String? = null,
     val splitSpec: SplitSpec = SplitSpec.None,
+    val playlistSubfolder: String? = null,
+    val needsFailedPrompt: Boolean = false,
     val tracks: List<TrackProgress> = emptyList(),
     val createdAt: Long = System.currentTimeMillis()
 )

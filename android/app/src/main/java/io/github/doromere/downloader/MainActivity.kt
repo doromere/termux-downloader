@@ -175,6 +175,8 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     },
+                    onRetryFailedTracks = { id -> DownloadService.retryFailed(this, id) },
+                    onSkipFailedTracks = { id -> DownloadRepository.skipFailedTracks(id) },
                     onRemoveTask = { id -> DownloadRepository.removeTask(id) },
                     onClearFinished = { DownloadRepository.clearFinished() },
                     onUpdateSettings = { DownloadRepository.updateSettings(it) },

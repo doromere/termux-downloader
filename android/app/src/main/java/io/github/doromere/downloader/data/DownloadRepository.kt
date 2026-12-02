@@ -153,6 +153,41 @@ object DownloadRepository {
         saveHistory()
     }
 
+    fun skipFailedTracks(id: String) {
+        updateTask(id) { task ->
+            val updated = task.tracks.map {
+                if (it.status == TrackStatus.FAILED) it.copy(status = TrackStatus.SKIPPED) else it
+            }
+            val done = updated.count { it.status == TrackStatus.COMPLETED }
+            val skipped = updated.count { it.status == TrackStatus.SKIPPED }
+            val total = updated.size
+            val detail = if (skipped > 0) "Сохранено ($done из $total, пропущено: $skipped)" else task.detail
+            task.copy(
+                needsFailedPrompt = false,
+                detail = detail,
+                tracks = updated
+            )
+        }
+    }
+
+    fun prepareRetryFailedTracks(id: String) {
+        updateTask(id) { task ->
+            val updated = task.tracks.map {
+                if (it.status == TrackStatus.FAILED || it.status == TrackStatus.SKIPPED || it.status == TrackStatus.CANCELLED) {
+                    it.copy(status = TrackStatus.QUEUED, progress = 0f, errorMessage = null)
+                } else {
+                    it
+                }
+            }
+            task.copy(
+                status = DownloadStatus.QUEUED,
+                needsFailedPrompt = false,
+                detail = "Подготовка повтора…",
+                tracks = updated
+            )
+        }
+    }
+
     fun getTask(id: String): DownloadTask? = _tasks.value.firstOrNull { it.id == id }
 
     private fun loadSettings() {
@@ -182,6 +217,8 @@ object DownloadRepository {
                         put("index", tr.index)
                         put("title", tr.title)
                         put("artist", tr.artist)
+                        put("sourceUrl", tr.sourceUrl)
+                        put("errorMessage", tr.errorMessage ?: JSONObject.NULL)
                         put("status", tr.status.name)
                         put("progress", tr.progress.toDouble())
                     }
@@ -203,6 +240,8 @@ object DownloadRepository {
                     put("savedPath", t.savedPath ?: JSONObject.NULL)
                     put("savedUri", t.savedUri ?: JSONObject.NULL)
                     put("splitSpec", t.splitSpec.serialize())
+                    put("playlistSubfolder", t.playlistSubfolder ?: JSONObject.NULL)
+                    put("needsFailedPrompt", t.needsFailedPrompt)
                     put("tracks", tracksArr)
                     put("createdAt", t.createdAt)
                 }
@@ -245,6 +284,8 @@ object DownloadRepository {
                                 index = to.optInt("index", j),
                                 title = to.optString("title"),
                                 artist = to.optString("artist"),
+                                sourceUrl = to.optString("sourceUrl"),
+                                errorMessage = if (to.isNull("errorMessage")) null else to.optString("errorMessage"),
                                 status = ts,
                                 progress = to.optDouble("progress", 0.0).toFloat()
                             )
@@ -267,6 +308,8 @@ object DownloadRepository {
                         savedPath = if (o.isNull("savedPath")) null else o.optString("savedPath"),
                         savedUri = if (o.isNull("savedUri")) null else o.optString("savedUri"),
                         splitSpec = SplitSpec.deserialize(o.optString("splitSpec", "NONE")),
+                        playlistSubfolder = if (o.isNull("playlistSubfolder")) null else o.optString("playlistSubfolder"),
+                        needsFailedPrompt = o.optBoolean("needsFailedPrompt", false),
                         tracks = tracks,
                         createdAt = o.optLong("createdAt", System.currentTimeMillis())
                     )

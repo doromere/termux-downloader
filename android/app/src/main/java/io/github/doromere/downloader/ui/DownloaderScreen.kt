@@ -101,6 +101,8 @@ fun DownloaderScreen(
     onOpenTask: (DownloadTask) -> Unit,
     onCancelTask: (String) -> Unit,
     onRetryTask: (DownloadTask) -> Unit,
+    onRetryFailedTracks: (String) -> Unit,
+    onSkipFailedTracks: (String) -> Unit,
     onRemoveTask: (String) -> Unit,
     onClearFinished: () -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
@@ -292,6 +294,8 @@ fun DownloaderScreen(
                                     onOpen = { onOpenTask(task) },
                                     onCancel = { onCancelTask(task.id) },
                                     onRetry = { onRetryTask(task) },
+                                    onRetryFailed = { onRetryFailedTracks(task.id) },
+                                    onSkipFailed = { onSkipFailedTracks(task.id) },
                                     onRemove = { onRemoveTask(task.id) }
                                 )
                             }
@@ -358,6 +362,59 @@ fun DownloaderScreen(
             }
         )
     }
+
+    val failedPromptTask = tasks.firstOrNull { it.needsFailedPrompt }
+    failedPromptTask?.let { promptTask ->
+        val failedTracks = promptTask.tracks.filter { it.status == TrackStatus.FAILED }
+        val doneCount = promptTask.tracks.count { it.status == TrackStatus.COMPLETED }
+        AlertDialog(
+            onDismissRequest = { onSkipFailedTracks(promptTask.id) },
+            title = { Text("Часть треков не скачалась") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = "«${promptTask.title ?: promptTask.service}» — скачано $doneCount из ${promptTask.tracks.size}. Ошибок: ${failedTracks.size}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    HorizontalDivider()
+                    failedTracks.forEach { tr ->
+                        Column {
+                            Text(
+                                text = "${tr.index + 1}. ${tr.displayTitle}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (!tr.errorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = tr.errorMessage,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onRetryFailedTracks(promptTask.id) }) {
+                    Text("Скачать снова (${failedTracks.size})")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onSkipFailedTracks(promptTask.id) }) {
+                    Text("Пропустить")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -411,6 +468,8 @@ private fun CompactTaskCard(
     onOpen: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onSkipFailed: () -> Unit,
     onRemove: () -> Unit
 ) {
     val cardModifier = if (task.status == DownloadStatus.FAILED) {
@@ -482,8 +541,16 @@ private fun CompactTaskCard(
                             )
                         }
                     }
-                    if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED) {
-                        IconButton(onClick = onRetry, modifier = Modifier.size(32.dp)) {
+                    val hasRetryableTracks = task.tracks.any {
+                        it.status == TrackStatus.FAILED ||
+                            it.status == TrackStatus.SKIPPED ||
+                            it.status == TrackStatus.CANCELLED
+                    } && (task.status == DownloadStatus.COMPLETED || task.tracks.any { it.status == TrackStatus.COMPLETED })
+                    if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED || hasRetryableTracks) {
+                        IconButton(
+                            onClick = { if (hasRetryableTracks) onRetryFailed() else onRetry() },
+                            modifier = Modifier.size(32.dp)
+                        ) {
                             Icon(Icons.Default.Refresh, contentDescription = "Повторить", modifier = Modifier.size(18.dp))
                         }
                     }
@@ -510,12 +577,34 @@ private fun CompactTaskCard(
                     Column(modifier = Modifier.padding(top = 6.dp)) {
                         HorizontalDivider(modifier = Modifier.padding(bottom = 4.dp))
                         val doneTracks = task.tracks.count { it.status == TrackStatus.COMPLETED }
-                        Text(
-                            text = "Треки: $doneTracks / ${task.tracks.size}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(bottom = 4.dp)
-                        )
+                        val failedCount = task.tracks.count { it.status == TrackStatus.FAILED }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                        ) {
+                            Text(
+                                text = "Треки: $doneTracks / ${task.tracks.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (failedCount > 0 && task.status != DownloadStatus.RUNNING) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Скачать снова ($failedCount)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.clickable(onClick = onRetryFailed)
+                                    )
+                                    Text(
+                                        text = "Пропустить",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.clickable(onClick = onSkipFailed)
+                                    )
+                                }
+                            }
+                        }
                         task.tracks.forEach { track ->
                             TrackProgressRow(track)
                         }
@@ -564,6 +653,11 @@ private fun TrackProgressRow(track: TrackProgress) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+                TrackStatus.SKIPPED -> Text(
+                    text = "проп.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 TrackStatus.CANCELLED -> Text(
                     text = "отм.",
                     style = MaterialTheme.typography.labelSmall,
@@ -575,6 +669,15 @@ private fun TrackProgressRow(track: TrackProgress) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+        if (track.status == TrackStatus.FAILED && !track.errorMessage.isNullOrBlank()) {
+            Text(
+                text = track.errorMessage,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error
+            )
         }
         if (track.status == TrackStatus.RUNNING) {
             LinearProgressIndicator(
